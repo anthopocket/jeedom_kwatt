@@ -306,7 +306,7 @@ class kwatt extends eqLogic {
 			} elseif ($this->getConfiguration('cur_' . $p) != $def['key']) {
 				// Changement de période
 				if ($p == 'jour') {
-					$hier = round(max(0, $idx - floatval($snap)) * $coef, 3);
+					$hier = round(max(0, $idx - floatval($snap)) * $coef, 2);
 					$this->checkAndUpdateCmd('hier', $hier);
 					log::add(__CLASS__, 'info', $this->getHumanName() . ' : ' . __('nouveau jour, hier =', __FILE__) . ' ' . $hier);
 				}
@@ -315,7 +315,7 @@ class kwatt extends eqLogic {
 			$snap = floatval($snap);
 			$this->setConfiguration('snap_' . $p, $snap);
 			$this->setConfiguration('cur_' . $p, $def['key']);
-			$this->checkAndUpdateCmd($p, round(max(0, $idx - $snap) * $coef, 3));
+			$this->checkAndUpdateCmd($p, round(max(0, $idx - $snap) * $coef, 2));
 		}
 		$this->save(true); // true = sans relancer preSave/postSave
 		log::add(__CLASS__, 'debug', $this->getHumanName() . ' : index interne = ' . $idx);
@@ -370,34 +370,67 @@ class kwatt extends eqLogic {
 		return is_numeric($avg) ? floatval($avg) : null;
 	}
 
+	/*
+	 * Index d'un compteur à un instant donné, lu dans l'historique :
+	 * première valeur valide (> 0 et <= index actuel) à partir de cet instant.
+	 * On ne prend pas le minimum : une seule valeur parasite à 0 le fausserait.
+	 */
+	private function historyIndexAt($_src, $_fromTs, $_maxRaw) {
+		if (!$_src->getIsHistorized()) {
+			return null;
+		}
+		$now = time();
+		foreach (array($_fromTs + 86400, $now) as $toTs) {
+			$toTs = min($toTs, $now);
+			try {
+				$rows = history::all($_src->getId(), date('Y-m-d H:i:s', $_fromTs), date('Y-m-d H:i:s', $toTs));
+			} catch (Exception $e) {
+				log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('lecture historique impossible', __FILE__) . ' : ' . $e->getMessage());
+				return null;
+			}
+			if (!is_array($rows) || count($rows) == 0) {
+				continue;
+			}
+			usort($rows, function ($a, $b) {
+				return strcmp($a->getDatetime(), $b->getDatetime());
+			});
+			foreach ($rows as $row) {
+				$v = $row->getValue();
+				if (is_numeric($v) && floatval($v) > 0 && floatval($v) <= $_maxRaw) {
+					return floatval($v);
+				}
+			}
+		}
+		return null;
+	}
+
 	/* Index au début de la période, reconstitué depuis l'historique */
 	private function initSnap($_src, $_start, $_idx) {
 		$startTs = strtotime($_start);
 		if ($this->isPowerMode()) {
 			$avg = $this->getAvgPower($_src, $startTs, time());
 			if ($avg === null) {
+				log::add(__CLASS__, 'info', $this->getHumanName() . ' : ' . __('pas d\'historique de puissance depuis', __FILE__) . ' ' . $_start . ', ' . __('départ à maintenant', __FILE__));
 				return $_idx;
 			}
-			return $_idx - $this->fixPower($avg) * (time() - $startTs) / 3600;
+			$snap = $_idx - $this->fixPower($avg) * (time() - $startTs) / 3600;
+			log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('puissance moyenne depuis', __FILE__) . ' ' . $_start . ' = ' . round($avg, 1) . ' W');
+			return $snap;
 		}
-		if (!$_src->getIsHistorized()) {
+		$offset = floatval($this->getConfiguration('offset', 0));
+		$v = $this->historyIndexAt($_src, $startTs, $_idx - $offset);
+		if ($v === null) {
+			log::add(__CLASS__, 'info', $this->getHumanName() . ' : ' . __('pas d\'historique depuis', __FILE__) . ' ' . $_start . ', ' . __('départ à maintenant', __FILE__));
 			return $_idx;
 		}
-		try {
-			$stat = history::getStatistique($_src->getId(), $_start, date('Y-m-d H:i:s'));
-		} catch (Exception $e) {
-			return $_idx;
-		}
-		if (!isset($stat['min']) || !is_numeric($stat['min']) || floatval($stat['min']) <= 0) {
-			return $_idx;
-		}
-		$snap = floatval($stat['min']) + floatval($this->getConfiguration('offset', 0));
-		return min($snap, $_idx);
+		log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('index au', __FILE__) . ' ' . $_start . ' = ' . $v);
+		return min($v + $offset, $_idx);
 	}
 
 	/* Valeur d'Hier dès la création (depuis l'historique) */
 	private function initHier($_src, $_coef) {
 		if (!$_src->getIsHistorized()) {
+			log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('la commande source n\'est pas historisée : impossible de reconstituer les valeurs passées', __FILE__));
 			return;
 		}
 		$startTs = strtotime(date('Y-m-d 00:00:00', strtotime('-1 day')));
@@ -409,16 +442,18 @@ class kwatt extends eqLogic {
 				$hier = $this->fixPower($avg) * 24;
 			}
 		} else {
-			try {
-				$stat = history::getStatistique($_src->getId(), date('Y-m-d H:i:s', $startTs), date('Y-m-d H:i:s', $endTs));
-				if (isset($stat['min'], $stat['max']) && is_numeric($stat['min']) && is_numeric($stat['max'])) {
-					$hier = max(0, floatval($stat['max']) - floatval($stat['min']));
+			$raw = $_src->execCmd();
+			if (is_numeric($raw)) {
+				$a = $this->historyIndexAt($_src, $startTs, floatval($raw));
+				$b = $this->historyIndexAt($_src, $endTs, floatval($raw));
+				if ($a !== null && $b !== null && $b >= $a) {
+					$hier = $b - $a;
 				}
-			} catch (Exception $e) {
 			}
 		}
 		if ($hier !== null) {
-			$this->checkAndUpdateCmd('hier', round($hier * $_coef, 3));
+			$this->checkAndUpdateCmd('hier', round($hier * $_coef, 2));
+			log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('hier reconstitué', __FILE__) . ' = ' . round($hier * $_coef, 2));
 		}
 	}
 

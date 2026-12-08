@@ -1,5 +1,12 @@
 # Changelog kWatt
 
+## 1.3 (08/12/2026)
+- Valeurs affichées avec 2 décimales (ex : 0,82 kWh)
+
+## 1.2 (08/12/2026)
+- Correction du recalcul depuis l'historique (mode index) : on prend la première valeur valide après le début de chaque période au lieu du minimum (une valeur parasite à 0 bloquait tout)
+- Logs détaillés de la reconstitution (index de début de chaque période, hier, commande non historisée)
+
 ## 1.1 (08/12/2026)
 - Mode puissance calculé comme l'intégration Riemann de Home Assistant : trapèzes / gauche / droite, calcul à chaque nouvelle valeur, cron en max_sub_interval, valeurs indisponibles non comptées
 
