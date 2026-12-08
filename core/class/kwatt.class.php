@@ -19,10 +19,19 @@ require_once __DIR__ . '/../../../../core/php/core.inc.php';
  * kWatt : consommation Aujourd'hui / Hier / Semaine / Mois / Année
  * à partir d'un index (kWh ou Wh) ou d'une puissance instantanée (W).
  *
- * Principe : on mémorise l'index au début de chaque période (snapshot).
- * Conso de la période = index actuel - index de début de période.
- * En mode puissance, le plugin fabrique son propre index (Wh) en intégrant
- * la puissance moyenne temporelle entre deux passages du cron.
+ * Mode index : on mémorise l'index au début de chaque période (snapshot).
+ *   Conso de la période = index actuel - index de début de période
+ *   (même principe que le « utility_meter » de Home Assistant).
+ *
+ * Mode puissance : même principe que l'intégration « Riemann sum integral »
+ *   de Home Assistant :
+ *   - à chaque nouvelle valeur de puissance (listener), on ajoute l'aire entre
+ *     la valeur précédente et la nouvelle : méthode trapèzes (défaut),
+ *     gauche ou droite ;
+ *   - si la puissance ne change pas, le cron joue le rôle du « max_sub_interval » :
+ *     il intègre la dernière valeur maintenue jusqu'à maintenant ;
+ *   - une valeur non numérique (équipement indisponible) n'est pas intégrée.
+ *   Cela donne un index virtuel en Wh, découpé ensuite par période.
  */
 class kwatt extends eqLogic {
 
@@ -34,12 +43,11 @@ class kwatt extends eqLogic {
 		'annee'   => 'Année',
 	);
 
-
 	/* Clés internes (état du calcul), stockées dans la configuration */
 	const STATE_KEYS = array(
 		'snap_jour', 'snap_semaine', 'snap_mois', 'snap_annee',
 		'cur_jour', 'cur_semaine', 'cur_mois', 'cur_annee',
-		'last_raw', 'offset', 'pw_last_ts', 'pw_index',
+		'last_raw', 'offset', 'pw_index',
 	);
 
 	const DEFAULT_CRON = '*/5 * * * *';
@@ -61,6 +69,65 @@ class kwatt extends eqLogic {
 			} catch (Exception $e) {
 				log::add(__CLASS__, 'error', $eqLogic->getHumanName() . ' : ' . __('Erreur cron', __FILE__) . ' (' . $autorefresh . ') : ' . $e->getMessage());
 			}
+		}
+	}
+
+	/*     * ***********************Listener (mode puissance)*************************** */
+
+	/* Appelé par Jeedom à chaque nouvelle valeur de la commande puissance */
+	public static function pullPower($_option) {
+		$id = isset($_option['eqLogic_id']) ? $_option['eqLogic_id'] : 0;
+		$value = isset($_option['value']) ? $_option['value'] : null;
+		$ts = (isset($_option['datetime']) && strtotime($_option['datetime'])) ? strtotime($_option['datetime']) : time();
+		$fp = self::lock($id);
+		try {
+			$eqLogic = self::byId($id);
+			if (is_object($eqLogic) && $eqLogic->getIsEnable() && $eqLogic->isPowerMode()) {
+				$eqLogic->integrateSample($value, $ts);
+			}
+		} catch (Exception $e) {
+			log::add(__CLASS__, 'error', 'pullPower : ' . $e->getMessage());
+		}
+		self::unlock($fp);
+	}
+
+	private function getListener() {
+		return listener::byClassAndFunction(__CLASS__, 'pullPower', array('eqLogic_id' => intval($this->getId())));
+	}
+
+	private function setListener() {
+		$listener = $this->getListener();
+		$src = $this->getSourceCmd();
+		if (!$this->isPowerMode() || !$this->getIsEnable() || $src === null) {
+			if (is_object($listener)) {
+				$listener->remove();
+			}
+			return;
+		}
+		if (!is_object($listener)) {
+			$listener = new listener();
+			$listener->setClass(__CLASS__);
+			$listener->setFunction('pullPower');
+			$listener->setOption(array('eqLogic_id' => intval($this->getId())));
+		}
+		$listener->emptyEvent();
+		$listener->addEvent($src->getId());
+		$listener->save();
+	}
+
+	/* Verrou : le listener et le cron ne doivent pas écrire en même temps */
+	private static function lock($_id) {
+		$fp = @fopen(jeedom::getTmpFolder(__CLASS__) . '/lock_' . intval($_id), 'c');
+		if ($fp) {
+			flock($fp, LOCK_EX);
+		}
+		return $fp;
+	}
+
+	private static function unlock($_fp) {
+		if ($_fp) {
+			flock($_fp, LOCK_UN);
+			fclose($_fp);
 		}
 	}
 
@@ -102,7 +169,6 @@ class kwatt extends eqLogic {
 		return ($this->getConfiguration('source_type', 'index_kwh') == 'index_kwh') ? 1 : 0.001;
 	}
 
-
 	/* Traitement des puissances négatives (injection, pince montée à l'envers) */
 	private function fixPower($_p) {
 		switch ($this->getConfiguration('negative', 'ignore')) {
@@ -115,24 +181,120 @@ class kwatt extends eqLogic {
 		}
 	}
 
-	/*     * ***********************Calcul*************************** */
+	/*     * ***********************Intégration (mode puissance)*************************** */
+
+	/* Aire (Wh) entre deux points, comme l'intégration Riemann de Home Assistant */
+	private function area($_prev, $_new, $_dt) {
+		switch ($this->getConfiguration('method', 'trapezoidal')) {
+			case 'left':
+				$p = $_prev;
+				break;
+			case 'right':
+				$p = $_new;
+				break;
+			default:
+				$p = ($_prev + $_new) / 2;
+		}
+		return $p * $_dt / 3600;
+	}
+
+	/* État de l'intégration en cache (écrit souvent), sauvegardé en config par le cron */
+	private function loadPowerState() {
+		$st = $this->getCache('pw_state', '');
+		if (!is_array($st)) {
+			$st = array(
+				'index' => floatval($this->getConfiguration('pw_index', 0)),
+				'val'   => null,
+				'ts'    => 0,
+			);
+		}
+		return $st;
+	}
+
+	private function savePowerState($_st) {
+		$this->setCache('pw_state', $_st);
+	}
+
+	/* Nouvelle valeur de puissance reçue */
+	public function integrateSample($_value, $_ts) {
+		$st = $this->loadPowerState();
+		if (!is_numeric($_value)) {
+			// Indisponible : on n'intègre pas cet intervalle (comme HA)
+			$st['val'] = null;
+			$st['ts'] = $_ts;
+			$this->savePowerState($st);
+			return;
+		}
+		$v = $this->fixPower(floatval($_value));
+		if ($st['val'] !== null && $st['ts'] > 0) {
+			$dt = $_ts - $st['ts'];
+			if ($dt > 0 && $dt <= self::MAX_GAP_POWER) {
+				$st['index'] += $this->area($st['val'], $v, $dt);
+			} elseif ($dt > self::MAX_GAP_POWER) {
+				log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('trou de', __FILE__) . ' ' . round($dt / 3600, 1) . ' h ' . __('non intégré', __FILE__));
+			}
+		}
+		if ($_ts >= $st['ts']) {
+			$st['val'] = $v;
+			$st['ts'] = $_ts;
+		}
+		$this->savePowerState($st);
+	}
+
+	/* Passage du cron : la dernière valeur est maintenue jusqu'à maintenant (max_sub_interval) */
+	private function integrateHeld($_src) {
+		$now = time();
+		$st = $this->loadPowerState();
+		if ($st['val'] === null || $st['ts'] <= 0) {
+			// Pas encore de valeur connue : on part de la valeur actuelle
+			$raw = $_src->execCmd();
+			if (is_numeric($raw)) {
+				$st['val'] = $this->fixPower(floatval($raw));
+				$st['ts'] = $now;
+			}
+		} elseif ($now > $st['ts']) {
+			$dt = $now - $st['ts'];
+			if ($dt <= self::MAX_GAP_POWER) {
+				$st['index'] += $this->area($st['val'], $st['val'], $dt);
+			} else {
+				log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('trou de', __FILE__) . ' ' . round($dt / 3600, 1) . ' h ' . __('non intégré', __FILE__));
+			}
+			$st['ts'] = $now;
+		}
+		$this->savePowerState($st);
+		$this->setConfiguration('pw_index', $st['index']); // sauvegarde si le cache est vidé
+		return $st['index'];
+	}
+
+	/*     * ***********************Calcul des périodes*************************** */
 
 	public function compute() {
+		$fp = self::lock($this->getId());
+		try {
+			$eqLogic = self::byId($this->getId()); // version fraîche depuis la base
+			if (is_object($eqLogic)) {
+				$eqLogic->doCompute();
+			}
+		} catch (Exception $e) {
+			log::add(__CLASS__, 'error', $this->getHumanName() . ' : ' . $e->getMessage());
+		}
+		self::unlock($fp);
+	}
+
+	private function doCompute() {
 		$src = $this->getSourceCmd();
 		if ($src === null) {
 			log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('commande source introuvable', __FILE__));
 			return;
 		}
 
-		$idx = $this->isPowerMode() ? $this->integratePower($src) : $this->readIndex($src);
+		$idx = $this->isPowerMode() ? $this->integrateHeld($src) : $this->readIndex($src);
 		if ($idx === null) {
 			return;
 		}
 
 		$coef = $this->getCoef();
-		$first = self::isEmpty($this->getConfiguration('cur_jour', ''));
-
-		if ($first) {
+		if (self::isEmpty($this->getConfiguration('cur_jour', ''))) {
 			$this->initHier($src, $coef);
 		}
 
@@ -153,9 +315,7 @@ class kwatt extends eqLogic {
 			$snap = floatval($snap);
 			$this->setConfiguration('snap_' . $p, $snap);
 			$this->setConfiguration('cur_' . $p, $def['key']);
-
-			$value = round(max(0, $idx - $snap) * $coef, 3);
-			$this->checkAndUpdateCmd($p, $value);
+			$this->checkAndUpdateCmd($p, round(max(0, $idx - $snap) * $coef, 3));
 		}
 		$this->save(true); // true = sans relancer preSave/postSave
 		log::add(__CLASS__, 'debug', $this->getHumanName() . ' : index interne = ' . $idx);
@@ -190,32 +350,7 @@ class kwatt extends eqLogic {
 		return $raw + $offset;
 	}
 
-	/* Mode puissance : index virtuel (Wh) = intégrale de la puissance */
-	private function integratePower($_src) {
-		$now = time();
-		$lastTs = intval($this->getConfiguration('pw_last_ts', 0));
-		$energy = floatval($this->getConfiguration('pw_index', 0));
-
-		if ($lastTs > 0 && $now > $lastTs) {
-			$dt = $now - $lastTs;
-			if ($dt <= self::MAX_GAP_POWER) {
-				$p = $this->getAvgPower($_src, $lastTs, $now);
-				if ($p === null) {
-					$p = $_src->execCmd(); // repli : valeur instantanée
-				}
-				if (is_numeric($p)) {
-					$energy += $this->fixPower(floatval($p)) * $dt / 3600;
-				}
-			} else {
-				log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('trou de', __FILE__) . ' ' . round($dt / 3600, 1) . ' h ' . __('non intégré', __FILE__));
-			}
-		}
-		$this->setConfiguration('pw_last_ts', $now);
-		$this->setConfiguration('pw_index', $energy);
-		return $energy;
-	}
-
-	/* Puissance moyenne pondérée par le temps, depuis l'historique */
+	/* Puissance moyenne pondérée par le temps, depuis l'historique (initialisation) */
 	private function getAvgPower($_src, $_fromTs, $_toTs) {
 		if (!$_src->getIsHistorized()) {
 			return null;
@@ -283,14 +418,16 @@ class kwatt extends eqLogic {
 			}
 		}
 		if ($hier !== null) {
-			$hier = round($hier * $_coef, 3);
-			$this->checkAndUpdateCmd('hier', $hier);
+			$this->checkAndUpdateCmd('hier', round($hier * $_coef, 3));
 		}
 	}
 
 	public function resetState($_save = true) {
 		foreach (self::STATE_KEYS as $key) {
 			$this->setConfiguration($key, '');
+		}
+		if ($this->getId() != '') {
+			$this->setCache('pw_state', '');
 		}
 		if ($_save) {
 			$this->save(true);
@@ -325,13 +462,19 @@ class kwatt extends eqLogic {
 		foreach (self::CONSO as $lid => $name) {
 			$this->createInfo($lid, $name, $unit, $order++, in_array($lid, array('jour', 'hier')));
 		}
-
-
 		$this->createAction('refresh', __('Rafraîchir', __FILE__), $order++);
 		$this->createAction('recalc', __('Recalculer depuis l\'historique', __FILE__), $order++);
 
+		$this->setListener();
 		if ($this->getIsEnable() && $this->getSourceCmd() !== null) {
 			$this->compute();
+		}
+	}
+
+	public function preRemove() {
+		$listener = $this->getListener();
+		if (is_object($listener)) {
+			$listener->remove();
 		}
 	}
 

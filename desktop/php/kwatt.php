@@ -136,6 +136,18 @@ $eqLogics = eqLogic::byType($plugin->getId());
 								</div>
 							</div>
 							<div class="form-group powerOnly" style="display:none;">
+								<label class="col-sm-4 control-label">{{Méthode de calcul}}
+									<sup><i class="fas fa-question-circle tooltips" title="{{Comme l'intégration Riemann de Home Assistant. Trapèzes : le plus précis quand la puissance varie souvent. Gauche : pour une charge tout ou rien qui garde sa valeur longtemps (radiateur, chauffe-eau). Droite : surestime, rarement utile}}"></i></sup>
+								</label>
+								<div class="col-sm-6">
+									<select class="eqLogicAttr form-control" data-l1key="configuration" data-l2key="method">
+										<option value="trapezoidal">{{Trapèzes (recommandé)}}</option>
+										<option value="left">{{Gauche (charge tout ou rien)}}</option>
+										<option value="right">{{Droite}}</option>
+									</select>
+								</div>
+							</div>
+							<div class="form-group powerOnly" style="display:none;">
 								<label class="col-sm-4 control-label">{{Valeurs négatives}}
 									<sup><i class="fas fa-question-circle tooltips" title="{{Injection ou pince montée à l'envers}}"></i></sup>
 								</label>
@@ -151,7 +163,7 @@ $eqLogics = eqLogic::byType($plugin->getId());
 							<legend><i class="fas fa-sliders-h"></i> {{Calcul}}</legend>
 							<div class="form-group">
 								<label class="col-sm-4 control-label">{{Auto-actualisation (cron)}}
-									<sup><i class="fas fa-question-circle tooltips" title="{{Fréquence de mise à jour. Par défaut toutes les 5 min. Garder une fréquence qui passe par 00:00 pour une bascule de jour propre}}"></i></sup>
+									<sup><i class="fas fa-question-circle tooltips" title="{{Fréquence de mise à jour des commandes (5 min par défaut). En mode puissance, sert aussi d'intervalle maximum quand la puissance ne change pas (max_sub_interval de Home Assistant). Garder une fréquence qui passe par 00:00}}"></i></sup>
 								</label>
 								<div class="col-sm-6">
 									<div class="input-group">
@@ -174,7 +186,7 @@ $eqLogics = eqLogic::byType($plugin->getId());
 							<legend><i class="fas fa-info"></i> {{Fonctionnement}}</legend>
 							<div class="alert alert-info">
 								<p><b>{{Index}}</b> : {{le plugin mémorise l'index au début de chaque période. Conso = index actuel - index de début de période. Une remise à zéro du compteur est gérée automatiquement.}}</p>
-								<p><b>{{Puissance}}</b> : {{le plugin fabrique son propre index en intégrant la puissance moyenne entre deux mises à jour (commande source historisée recommandée).}}</p>
+								<p><b>{{Puissance}}</b> : {{calcul comme l'intégration Riemann de Home Assistant : à chaque nouvelle valeur, l'énergie entre la valeur précédente et la nouvelle est ajoutée (méthode des trapèzes par défaut). Si la puissance ne bouge pas, la dernière valeur est maintenue jusqu'au passage du cron. Une valeur non numérique (équipement indisponible) n'est pas comptée.}}</p>
 								<p>{{À la création ou au changement de source, les valeurs du jour, de la semaine, du mois, de l'année et d'hier sont reconstituées depuis l'historique de la commande source.}}</p>
 								<p>{{La commande « Recalculer depuis l'historique » repart de l'historique à tout moment.}}</p>
 							</div>

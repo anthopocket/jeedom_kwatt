@@ -9,7 +9,7 @@
   "author": "anthopocket",
   "require": "4.4",
   "category": "energy",
-  "pluginVersion": "1.0",
+  "pluginVersion": "1.1",
   "hasDependency": false,
   "hasOwnDeamon": false,
   "maxDependancyInstallTime": 0,
