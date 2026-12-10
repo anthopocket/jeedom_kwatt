@@ -48,7 +48,7 @@ class kwatt extends eqLogic {
 	const STATE_KEYS = array(
 		'snap_jour', 'snap_semaine', 'snap_mois', 'snap_annee',
 		'cur_jour', 'cur_semaine', 'cur_mois', 'cur_annee',
-		'src_state', 'pw_index',
+		'src_state', 'pw_index', 'active_src', 'missing_src',
 		// anciennes clés (versions <= 1.3)
 		'last_raw', 'offset',
 	);
@@ -399,6 +399,27 @@ class kwatt extends eqLogic {
 		self::unlock($fp);
 	}
 
+	/* Avertit une seule fois quand une source n'a pas de valeur, puis quand elle revient */
+	private function logMissing($_missing) {
+		$before = $this->getConfiguration('missing_src', '');
+		if (!is_array($before)) {
+			$before = array();
+		}
+		foreach ($_missing as $id) {
+			if (!in_array($id, $before)) {
+				log::add(__CLASS__, 'warning', $this->getHumanName() . ' : #' . $id . '# ' . __('n\'a pas de valeur : source mise de côté, les autres sources restent comptées', __FILE__));
+			} else {
+				log::add(__CLASS__, 'debug', $this->getHumanName() . ' : #' . $id . '# ' . __('toujours sans valeur', __FILE__));
+			}
+		}
+		foreach ($before as $id) {
+			if (!in_array($id, $_missing)) {
+				log::add(__CLASS__, 'info', $this->getHumanName() . ' : #' . $id . '# ' . __('a de nouveau une valeur', __FILE__));
+			}
+		}
+		$this->setConfiguration('missing_src', array_values($_missing));
+	}
+
 	private function doCompute() {
 		$sources = $this->getSources();
 		if (count($sources) == 0) {
@@ -406,29 +427,68 @@ class kwatt extends eqLogic {
 			return;
 		}
 
-		// Index de chaque source, puis total signé
+		// Index de chaque source. Une source sans valeur est mise de côté :
+		// les autres continuent d'être comptées.
+		$avail = array();
 		$values = array();
-		$idx = 0;
-		foreach ($sources as $k => $src) {
+		$missing = array();
+		foreach ($sources as $src) {
 			$v = $this->isPowerMode() ? $this->integrateHeld($src) : $this->readIndex($src);
 			if ($v === null) {
-				log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('pas encore de valeur pour', __FILE__) . ' #' . $src['id'] . '#');
-				return;
+				$missing[] = $src['id'];
+				continue;
 			}
-			$values[$k] = $v;
-			$idx += $src['sign'] * $v;
+			$avail[] = $src;
+			$values[] = $v;
+		}
+		$this->logMissing($missing);
+		if (count($avail) == 0) {
+			log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('aucune source n\'a de valeur, calcul en attente', __FILE__));
+			$this->save(true);
+			return;
+		}
+
+		// Une source qui arrive après coup est comptée à partir de maintenant :
+		// on décale les débuts de période de sa valeur actuelle (pas de saut).
+		$initialized = !self::isEmpty($this->getConfiguration('cur_jour', ''));
+		$active = $this->getConfiguration('active_src', '');
+		if ($initialized && is_array($active)) {
+			foreach ($avail as $k => $src) {
+				if (in_array($src['id'], $active)) {
+					continue;
+				}
+				foreach (array_keys(self::periodDefs()) as $p) {
+					$snap = $this->getConfiguration('snap_' . $p, '');
+					if (!self::isEmpty($snap)) {
+						$this->setConfiguration('snap_' . $p, floatval($snap) + $src['sign'] * $values[$k]);
+					}
+				}
+				$active[] = $src['id'];
+				log::add(__CLASS__, 'info', $this->getHumanName() . ' : #' . $src['id'] . '# ' . __('a maintenant une valeur : comptée à partir de maintenant', __FILE__));
+			}
+		} else {
+			$active = array();
+			foreach ($avail as $src) {
+				$active[] = $src['id'];
+			}
+		}
+		$this->setConfiguration('active_src', array_values(array_unique($active)));
+
+		$idx = 0;
+		foreach ($avail as $k => $src) {
+			$idx += $src['sign'] * $values[$k];
 		}
 
 		$coef = $this->getCoef();
 		if (self::isEmpty($this->getConfiguration('cur_jour', ''))) {
-			$this->initHier($sources, $coef);
+			$this->initHier($avail, $coef);
 		}
 
 		foreach (self::periodDefs() as $p => $def) {
 			$snap = $this->getConfiguration('snap_' . $p, '');
 			if (self::isEmpty($snap)) {
 				// Première fois : début de période reconstitué depuis l'historique
-				$snap = $this->initSnap($sources, $values, $def['start']);
+				$snap = $this->initSnap($avail, $values, $def['start']);
 			} elseif ($this->getConfiguration('cur_' . $p) != $def['key']) {
 				// Changement de période
 				if ($p == 'jour') {

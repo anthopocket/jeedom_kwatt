@@ -1,5 +1,10 @@
 # Changelog kWatt
 
+## 1.5 (10/12/2026)
+- Une source sans valeur (compteur qui ne communique pas) ne bloque plus l'équipement : elle est mise de côté et les autres sources restent comptées
+- Quand elle obtient une valeur, elle est comptée à partir de ce moment, sans saut dans les totaux
+- Avertissement dans le log une seule fois (et info quand la source revient), au lieu d'un message toutes les 5 min
+
 ## 1.4 (10/12/2026)
 - Plusieurs sources par équipement, chacune ajoutée (+) ou soustraite (−) : évite de passer par des virtuels (ex. Maison − PAC)
 - Chaque source est suivie séparément (remise à zéro, intégration, historique)

@@ -37,6 +37,6 @@ Le plugin n'a ni démon ni table SQL : il s'appuie sur l'historique Jeedom.
   - Si la puissance ne change pas, le cron maintient la dernière valeur jusqu'à maintenant (rôle du `max_sub_interval` de HA).
   - Une valeur non numérique n'est pas intégrée, et un trou de plus de 6 h non plus.
   - La commande n'a pas besoin d'être historisée pour le calcul : l'historique ne sert qu'à l'initialisation.
-- **Plusieurs sources** : chaque source est suivie séparément (remise à zéro, intégration, historique), puis on fait la somme signée. Une période dont le total est négatif affiche 0.
+- **Plusieurs sources** : chaque source est suivie séparément (remise à zéro, intégration, historique), puis on fait la somme signée. Une période dont le total est négatif affiche 0. Une source sans valeur est mise de côté (avertissement dans le log) ; quand elle revient, elle est comptée à partir de ce moment, sans saut.
 - **Bascule** : au premier passage d'un nouveau jour (lundi pour la semaine, le 1er pour le mois et l'année). Gardez un cron qui passe par 00:00.
 - **Initialisation** : à la création ou au changement de source, les valeurs sont reconstituées depuis l'historique de la commande source.
