@@ -8,7 +8,7 @@
 
 /* JavaScript pur (sans jQuery) */
 
-/* Affiche l'option "valeurs négatives" seulement en mode puissance */
+/* Affiche les options propres au mode puissance */
 function kwattToggleMode() {
   const sel = document.getElementById('sel_sourceType')
   if (!sel) return
@@ -20,20 +20,82 @@ function kwattToggleMode() {
 
 document.getElementById('sel_sourceType')?.addEventListener('change', kwattToggleMode)
 
-/* Sélection de la commande source */
-document.getElementById('bt_selectSourceCmd')?.addEventListener('click', function() {
-  jeedom.cmd.getSelectModal({ cmd: { type: 'info', subType: 'numeric' } }, function(result) {
-    const input = document.querySelector('.eqLogicAttr[data-l1key="configuration"][data-l2key="source_cmd"]')
-    if (input) input.value = result.human
-  })
+/* ---------- Liste des sources (+ / −) ---------- */
+
+function kwattAddSource(_source) {
+  const container = document.getElementById('div_kwattSources')
+  if (!container) return
+  const source = _source || { cmd: '', sign: '+' }
+  const row = document.createElement('div')
+  row.classList.add('input-group', 'kwattSource')
+  row.style.marginBottom = '5px'
+  row.innerHTML =
+    '<span class="input-group-btn">' +
+    '<select class="form-control kwattSign roundedLeft" style="width:65px;font-weight:bold;">' +
+    '<option value="+">+</option><option value="-">−</option>' +
+    '</select>' +
+    '</span>' +
+    '<input type="text" class="form-control kwattCmd" placeholder="{{Choisir une commande}}">' +
+    '<span class="input-group-btn">' +
+    '<a class="btn btn-default kwattSelect" title="{{Rechercher une commande}}"><i class="fas fa-list-alt"></i></a>' +
+    '<a class="btn btn-danger kwattRemove roundedRight" title="{{Supprimer cette source}}"><i class="fas fa-minus-circle"></i></a>' +
+    '</span>'
+  row.querySelector('.kwattSign').value = (source.sign === '-') ? '-' : '+'
+  row.querySelector('.kwattCmd').value = source.cmd || ''
+  container.appendChild(row)
+}
+
+document.getElementById('bt_kwattAddSource')?.addEventListener('click', function() {
+  kwattAddSource()
+})
+
+document.getElementById('div_kwattSources')?.addEventListener('click', function(event) {
+  const row = event.target.closest('.kwattSource')
+  if (!row) return
+  if (event.target.closest('.kwattSelect')) {
+    jeedom.cmd.getSelectModal({ cmd: { type: 'info', subType: 'numeric' } }, function(result) {
+      row.querySelector('.kwattCmd').value = result.human
+    })
+  } else if (event.target.closest('.kwattRemove')) {
+    row.remove()
+  }
 })
 
 /* Appelé par le core après le chargement de l'équipement */
 function printEqLogic(_eqLogic) {
   kwattToggleMode()
+  const container = document.getElementById('div_kwattSources')
+  if (!container) return
+  container.innerHTML = ''
+  const conf = (_eqLogic && _eqLogic.configuration) ? _eqLogic.configuration : {}
+  let sources = conf.sources
+  if (sources && !Array.isArray(sources)) {
+    sources = Object.values(sources)
+  }
+  if (!sources || sources.length === 0) {
+    sources = (conf.source_cmd) ? [{ cmd: conf.source_cmd, sign: '+' }] : [{ cmd: '', sign: '+' }]
+  }
+  sources.forEach(function(source) {
+    kwattAddSource(source)
+  })
 }
 
-/* Tableau des commandes */
+/* Appelé par le core avant la sauvegarde de l'équipement */
+function saveEqLogic(_eqLogic) {
+  if (!_eqLogic.configuration) _eqLogic.configuration = {}
+  const sources = []
+  document.querySelectorAll('#div_kwattSources .kwattSource').forEach(function(row) {
+    const cmd = row.querySelector('.kwattCmd').value.trim()
+    if (cmd !== '') {
+      sources.push({ cmd: cmd, sign: row.querySelector('.kwattSign').value })
+    }
+  })
+  _eqLogic.configuration.sources = sources
+  return _eqLogic
+}
+
+/* ---------- Tableau des commandes ---------- */
+
 function addCmdToTable(_cmd) {
   if (!isset(_cmd)) {
     var _cmd = { configuration: {} }

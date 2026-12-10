@@ -123,16 +123,12 @@ $eqLogics = eqLogic::byType($plugin->getId());
 								</div>
 							</div>
 							<div class="form-group">
-								<label class="col-sm-4 control-label">{{Commande source}}
-									<sup><i class="fas fa-question-circle tooltips" title="{{Commande info numérique : index du compteur ou puissance instantanée. Elle doit être historisée pour initialiser les valeurs et, en mode puissance, pour un calcul précis}}"></i></sup>
+								<label class="col-sm-4 control-label">{{Sources}}
+									<sup><i class="fas fa-question-circle tooltips" title="{{Une ou plusieurs commandes info numériques (index ou puissance, toutes du même type), chacune ajoutée (+) ou soustraite (−). Exemple : Maison − PAC − Chauffe-eau. Historisées pour pouvoir reconstituer les valeurs passées}}"></i></sup>
 								</label>
-								<div class="col-sm-6">
-									<div class="input-group">
-										<input type="text" class="eqLogicAttr form-control roundedLeft" data-l1key="configuration" data-l2key="source_cmd" placeholder="{{Choisir une commande}}">
-										<span class="input-group-btn">
-											<a class="btn btn-default roundedRight" id="bt_selectSourceCmd" title="{{Rechercher une commande}}"><i class="fas fa-list-alt"></i></a>
-										</span>
-									</div>
+								<div class="col-sm-8">
+									<div id="div_kwattSources"></div>
+									<a class="btn btn-sm btn-success" id="bt_kwattAddSource"><i class="fas fa-plus-circle"></i> {{Ajouter une source}}</a>
 								</div>
 							</div>
 							<div class="form-group powerOnly" style="display:none;">

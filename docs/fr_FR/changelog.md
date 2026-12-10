@@ -1,5 +1,10 @@
 # Changelog kWatt
 
+## 1.4 (10/12/2026)
+- Plusieurs sources par équipement, chacune ajoutée (+) ou soustraite (−) : évite de passer par des virtuels (ex. Maison − PAC)
+- Chaque source est suivie séparément (remise à zéro, intégration, historique)
+- Migration automatique des équipements existants (une source « + »)
+
 ## 1.3 (08/12/2026)
 - Valeurs affichées avec 2 décimales (ex : 0,82 kWh)
 

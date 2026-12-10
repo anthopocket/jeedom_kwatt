@@ -17,21 +17,22 @@ require_once __DIR__ . '/../../../../core/php/core.inc.php';
 
 /**
  * kWatt : consommation Aujourd'hui / Hier / Semaine / Mois / Année
- * à partir d'un index (kWh ou Wh) ou d'une puissance instantanée (W).
+ * à partir d'un ou plusieurs index (kWh ou Wh) ou puissances instantanées (W),
+ * chacun ajouté (+) ou soustrait (-).
  *
- * Mode index : on mémorise l'index au début de chaque période (snapshot).
- *   Conso de la période = index actuel - index de début de période
+ * Chaque source est suivie séparément (index propre, remise à zéro, intégration),
+ * puis on fait la somme signée : c'est l'index total.
+ *
+ * Mode index : on mémorise l'index total au début de chaque période (snapshot).
+ *   Conso de la période = index total actuel - index total de début de période
  *   (même principe que le « utility_meter » de Home Assistant).
  *
  * Mode puissance : même principe que l'intégration « Riemann sum integral »
- *   de Home Assistant :
- *   - à chaque nouvelle valeur de puissance (listener), on ajoute l'aire entre
- *     la valeur précédente et la nouvelle : méthode trapèzes (défaut),
- *     gauche ou droite ;
- *   - si la puissance ne change pas, le cron joue le rôle du « max_sub_interval » :
- *     il intègre la dernière valeur maintenue jusqu'à maintenant ;
+ *   de Home Assistant, pour chaque source :
+ *   - à chaque nouvelle valeur (listener), on ajoute l'aire entre la valeur
+ *     précédente et la nouvelle : méthode trapèzes (défaut), gauche ou droite ;
+ *   - si la puissance ne change pas, le cron joue le rôle du « max_sub_interval » ;
  *   - une valeur non numérique (équipement indisponible) n'est pas intégrée.
- *   Cela donne un index virtuel en Wh, découpé ensuite par période.
  */
 class kwatt extends eqLogic {
 
@@ -47,7 +48,9 @@ class kwatt extends eqLogic {
 	const STATE_KEYS = array(
 		'snap_jour', 'snap_semaine', 'snap_mois', 'snap_annee',
 		'cur_jour', 'cur_semaine', 'cur_mois', 'cur_annee',
-		'last_raw', 'offset', 'pw_index',
+		'src_state', 'pw_index',
+		// anciennes clés (versions <= 1.3)
+		'last_raw', 'offset',
 	);
 
 	const DEFAULT_CRON = '*/5 * * * *';
@@ -74,7 +77,7 @@ class kwatt extends eqLogic {
 
 	/*     * ***********************Listener (mode puissance)*************************** */
 
-	/* Appelé par Jeedom à chaque nouvelle valeur de la commande puissance */
+	/* Appelé par Jeedom à chaque nouvelle valeur d'une des commandes puissance */
 	public static function pullPower($_option) {
 		$id = isset($_option['eqLogic_id']) ? $_option['eqLogic_id'] : 0;
 		$value = isset($_option['value']) ? $_option['value'] : null;
@@ -83,7 +86,17 @@ class kwatt extends eqLogic {
 		try {
 			$eqLogic = self::byId($id);
 			if (is_object($eqLogic) && $eqLogic->getIsEnable() && $eqLogic->isPowerMode()) {
-				$eqLogic->integrateSample($value, $ts);
+				$sources = $eqLogic->getSources();
+				$cmdId = isset($_option['event_id']) ? intval(str_replace('#', '', $_option['event_id'])) : 0;
+				if ($cmdId == 0 && count($sources) == 1) {
+					$cmdId = $sources[0]['id'];
+				}
+				foreach ($sources as $src) {
+					if ($src['id'] == $cmdId) {
+						$eqLogic->integrateSample($cmdId, $value, $ts);
+						break;
+					}
+				}
 			}
 		} catch (Exception $e) {
 			log::add(__CLASS__, 'error', 'pullPower : ' . $e->getMessage());
@@ -97,8 +110,8 @@ class kwatt extends eqLogic {
 
 	private function setListener() {
 		$listener = $this->getListener();
-		$src = $this->getSourceCmd();
-		if (!$this->isPowerMode() || !$this->getIsEnable() || $src === null) {
+		$sources = $this->getSources();
+		if (!$this->isPowerMode() || !$this->getIsEnable() || count($sources) == 0) {
 			if (is_object($listener)) {
 				$listener->remove();
 			}
@@ -111,7 +124,9 @@ class kwatt extends eqLogic {
 			$listener->setOption(array('eqLogic_id' => intval($this->getId())));
 		}
 		$listener->emptyEvent();
-		$listener->addEvent($src->getId());
+		foreach ($sources as $src) {
+			$listener->addEvent($src['id']);
+		}
 		$listener->save();
 	}
 
@@ -146,18 +161,63 @@ class kwatt extends eqLogic {
 		return ($_value === '' || $_value === null);
 	}
 
-	/*     * ***********************Source*************************** */
+	/*     * ***********************Sources*************************** */
 
-	public function getSourceCmd() {
-		$id = str_replace('#', '', trim($this->getConfiguration('source_cmd', '')));
-		if (!is_numeric($id)) {
-			return null;
+	/* Liste brute des sources : [['cmd' => '#12#', 'sign' => '+'], ...] */
+	private function getRawSources() {
+		$list = $this->getConfiguration('sources', '');
+		if (!is_array($list)) {
+			$list = array();
 		}
-		$cmd = cmd::byId($id);
-		if (!is_object($cmd) || $cmd->getType() != 'info') {
-			return null;
+		$list = array_values($list);
+		// Compatibilité versions <= 1.3 : une seule commande source
+		if (count($list) == 0 && trim($this->getConfiguration('source_cmd', '')) != '') {
+			$list[] = array('cmd' => $this->getConfiguration('source_cmd'), 'sign' => '+');
 		}
-		return $cmd;
+		return $list;
+	}
+
+	/* Sources valides : [['id' => 12, 'cmd' => cmd, 'sign' => 1 | -1], ...] */
+	public function getSources() {
+		$return = array();
+		foreach ($this->getRawSources() as $row) {
+			if (!is_array($row) || !isset($row['cmd']) || trim($row['cmd']) == '') {
+				continue;
+			}
+			$cmd = null;
+			$str = trim($row['cmd']);
+			$id = str_replace('#', '', $str);
+			if (is_numeric($id)) {
+				$cmd = cmd::byId($id);
+			} else {
+				try {
+					$cmd = cmd::byString($str);
+				} catch (Exception $e) {
+					$cmd = null;
+				}
+			}
+			if (!is_object($cmd) || $cmd->getType() != 'info') {
+				log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('source introuvable', __FILE__) . ' ' . $str);
+				continue;
+			}
+			$return[] = array(
+				'id'   => intval($cmd->getId()),
+				'cmd'  => $cmd,
+				'sign' => (isset($row['sign']) && $row['sign'] == '-') ? -1 : 1,
+			);
+		}
+		return $return;
+	}
+
+	/* Signature des sources, pour détecter un changement de configuration */
+	private function sourcesSignature() {
+		$sig = array();
+		foreach ($this->getRawSources() as $row) {
+			if (is_array($row) && isset($row['cmd']) && trim($row['cmd']) != '') {
+				$sig[] = ((isset($row['sign']) && $row['sign'] == '-') ? '-' : '+') . trim($row['cmd']);
+			}
+		}
+		return implode('|', $sig);
 	}
 
 	public function isPowerMode() {
@@ -198,31 +258,34 @@ class kwatt extends eqLogic {
 		return $p * $_dt / 3600;
 	}
 
-	/* État de l'intégration en cache (écrit souvent), sauvegardé en config par le cron */
-	private function loadPowerState() {
-		$st = $this->getCache('pw_state', '');
-		if (!is_array($st)) {
-			$st = array(
-				'index' => floatval($this->getConfiguration('pw_index', 0)),
-				'val'   => null,
-				'ts'    => 0,
-			);
+	/* État de l'intégration d'une source, en cache (écrit souvent), sauvegardé en config par le cron */
+	private function loadPowerState($_cmdId) {
+		$all = $this->getCache('pw_state', '');
+		if (is_array($all) && isset($all[$_cmdId]) && is_array($all[$_cmdId])) {
+			return $all[$_cmdId];
 		}
-		return $st;
+		$saved = $this->getConfiguration('pw_index', '');
+		$index = (is_array($saved) && isset($saved[$_cmdId])) ? floatval($saved[$_cmdId]) : 0;
+		return array('index' => $index, 'val' => null, 'ts' => 0);
 	}
 
-	private function savePowerState($_st) {
-		$this->setCache('pw_state', $_st);
+	private function savePowerState($_cmdId, $_st) {
+		$all = $this->getCache('pw_state', '');
+		if (!is_array($all)) {
+			$all = array();
+		}
+		$all[$_cmdId] = $_st;
+		$this->setCache('pw_state', $all);
 	}
 
-	/* Nouvelle valeur de puissance reçue */
-	public function integrateSample($_value, $_ts) {
-		$st = $this->loadPowerState();
+	/* Nouvelle valeur de puissance reçue pour une source */
+	public function integrateSample($_cmdId, $_value, $_ts) {
+		$st = $this->loadPowerState($_cmdId);
 		if (!is_numeric($_value)) {
 			// Indisponible : on n'intègre pas cet intervalle (comme HA)
 			$st['val'] = null;
 			$st['ts'] = $_ts;
-			$this->savePowerState($st);
+			$this->savePowerState($_cmdId, $st);
 			return;
 		}
 		$v = $this->fixPower(floatval($_value));
@@ -231,23 +294,24 @@ class kwatt extends eqLogic {
 			if ($dt > 0 && $dt <= self::MAX_GAP_POWER) {
 				$st['index'] += $this->area($st['val'], $v, $dt);
 			} elseif ($dt > self::MAX_GAP_POWER) {
-				log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('trou de', __FILE__) . ' ' . round($dt / 3600, 1) . ' h ' . __('non intégré', __FILE__));
+				log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('trou de', __FILE__) . ' ' . round($dt / 3600, 1) . ' h ' . __('non intégré', __FILE__) . ' (#' . $_cmdId . '#)');
 			}
 		}
 		if ($_ts >= $st['ts']) {
 			$st['val'] = $v;
 			$st['ts'] = $_ts;
 		}
-		$this->savePowerState($st);
+		$this->savePowerState($_cmdId, $st);
 	}
 
 	/* Passage du cron : la dernière valeur est maintenue jusqu'à maintenant (max_sub_interval) */
 	private function integrateHeld($_src) {
 		$now = time();
-		$st = $this->loadPowerState();
+		$id = $_src['id'];
+		$st = $this->loadPowerState($id);
 		if ($st['val'] === null || $st['ts'] <= 0) {
 			// Pas encore de valeur connue : on part de la valeur actuelle
-			$raw = $_src->execCmd();
+			$raw = $_src['cmd']->execCmd();
 			if (is_numeric($raw)) {
 				$st['val'] = $this->fixPower(floatval($raw));
 				$st['ts'] = $now;
@@ -257,13 +321,67 @@ class kwatt extends eqLogic {
 			if ($dt <= self::MAX_GAP_POWER) {
 				$st['index'] += $this->area($st['val'], $st['val'], $dt);
 			} else {
-				log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('trou de', __FILE__) . ' ' . round($dt / 3600, 1) . ' h ' . __('non intégré', __FILE__));
+				log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('trou de', __FILE__) . ' ' . round($dt / 3600, 1) . ' h ' . __('non intégré', __FILE__) . ' (#' . $id . '#)');
 			}
 			$st['ts'] = $now;
 		}
-		$this->savePowerState($st);
-		$this->setConfiguration('pw_index', $st['index']); // sauvegarde si le cache est vidé
+		$this->savePowerState($id, $st);
+		// Sauvegarde en configuration si le cache est vidé
+		$saved = $this->getConfiguration('pw_index', '');
+		if (!is_array($saved)) {
+			$saved = array();
+		}
+		$saved[$id] = $st['index'];
+		$this->setConfiguration('pw_index', $saved);
 		return $st['index'];
+	}
+
+	/*     * ***********************Mode index*************************** */
+
+	private function getSrcState($_cmdId) {
+		$all = $this->getConfiguration('src_state', '');
+		if (is_array($all) && isset($all[$_cmdId]) && is_array($all[$_cmdId])) {
+			return $all[$_cmdId];
+		}
+		return array('last_raw' => '', 'offset' => 0);
+	}
+
+	private function setSrcState($_cmdId, $_st) {
+		$all = $this->getConfiguration('src_state', '');
+		if (!is_array($all)) {
+			$all = array();
+		}
+		$all[$_cmdId] = $_st;
+		$this->setConfiguration('src_state', $all);
+	}
+
+	/* Lecture d'un index + gestion remise à zéro / changement de compteur.
+	   Valeur invalide : on reprend la dernière valeur connue. */
+	private function readIndex($_src) {
+		$id = $_src['id'];
+		$st = $this->getSrcState($id);
+		$last = $st['last_raw'];
+		$offset = floatval($st['offset']);
+		$raw = $_src['cmd']->execCmd();
+
+		if (!is_numeric($raw) || floatval($raw) == 0) {
+			log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('valeur invalide ignorée', __FILE__) . ' (#' . $id . '# = ' . $raw . ')');
+			return self::isEmpty($last) ? null : floatval($last) + $offset;
+		}
+		$raw = floatval($raw);
+		if (!self::isEmpty($last) && $raw < floatval($last)) {
+			if ($raw <= floatval($last) * 0.5) {
+				// Vraie remise à zéro : on cumule l'ancien index
+				$offset += floatval($last);
+				log::add(__CLASS__, 'info', $this->getHumanName() . ' : ' . __('remise à zéro du compteur détectée', __FILE__) . ' (#' . $id . '# : ' . $last . ' -> ' . $raw . ')');
+			} else {
+				// Petite baisse = valeur parasite, on garde la précédente
+				log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('baisse d\'index ignorée', __FILE__) . ' (#' . $id . '# : ' . $last . ' -> ' . $raw . ')');
+				$raw = floatval($last);
+			}
+		}
+		$this->setSrcState($id, array('last_raw' => $raw, 'offset' => $offset));
+		return $raw + $offset;
 	}
 
 	/*     * ***********************Calcul des périodes*************************** */
@@ -282,27 +400,35 @@ class kwatt extends eqLogic {
 	}
 
 	private function doCompute() {
-		$src = $this->getSourceCmd();
-		if ($src === null) {
-			log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('commande source introuvable', __FILE__));
+		$sources = $this->getSources();
+		if (count($sources) == 0) {
+			log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('aucune source valide', __FILE__));
 			return;
 		}
 
-		$idx = $this->isPowerMode() ? $this->integrateHeld($src) : $this->readIndex($src);
-		if ($idx === null) {
-			return;
+		// Index de chaque source, puis total signé
+		$values = array();
+		$idx = 0;
+		foreach ($sources as $k => $src) {
+			$v = $this->isPowerMode() ? $this->integrateHeld($src) : $this->readIndex($src);
+			if ($v === null) {
+				log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('pas encore de valeur pour', __FILE__) . ' #' . $src['id'] . '#');
+				return;
+			}
+			$values[$k] = $v;
+			$idx += $src['sign'] * $v;
 		}
 
 		$coef = $this->getCoef();
 		if (self::isEmpty($this->getConfiguration('cur_jour', ''))) {
-			$this->initHier($src, $coef);
+			$this->initHier($sources, $coef);
 		}
 
 		foreach (self::periodDefs() as $p => $def) {
 			$snap = $this->getConfiguration('snap_' . $p, '');
 			if (self::isEmpty($snap)) {
 				// Première fois : début de période reconstitué depuis l'historique
-				$snap = $this->initSnap($src, $def['start'], $idx);
+				$snap = $this->initSnap($sources, $values, $def['start']);
 			} elseif ($this->getConfiguration('cur_' . $p) != $def['key']) {
 				// Changement de période
 				if ($p == 'jour') {
@@ -318,50 +444,23 @@ class kwatt extends eqLogic {
 			$this->checkAndUpdateCmd($p, round(max(0, $idx - $snap) * $coef, 2));
 		}
 		$this->save(true); // true = sans relancer preSave/postSave
-		log::add(__CLASS__, 'debug', $this->getHumanName() . ' : index interne = ' . $idx);
+		log::add(__CLASS__, 'debug', $this->getHumanName() . ' : index total = ' . $idx);
 	}
 
-	/* Mode index : lecture + gestion remise à zéro / changement de compteur */
-	private function readIndex($_src) {
-		$raw = $_src->execCmd();
-		if (!is_numeric($raw)) {
-			return null;
-		}
-		$raw = floatval($raw);
-		if ($raw == 0) {
-			log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('index à 0 ignoré', __FILE__));
-			return null;
-		}
-		$last = $this->getConfiguration('last_raw', '');
-		$offset = floatval($this->getConfiguration('offset', 0));
-		if (!self::isEmpty($last) && $raw < floatval($last)) {
-			if ($raw <= floatval($last) * 0.5) {
-				// Vraie remise à zéro : on cumule l'ancien index
-				$offset += floatval($last);
-				$this->setConfiguration('offset', $offset);
-				log::add(__CLASS__, 'info', $this->getHumanName() . ' : ' . __('remise à zéro du compteur détectée', __FILE__) . ' (' . $last . ' -> ' . $raw . ')');
-			} else {
-				// Petite baisse = valeur parasite, on garde la précédente
-				log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('baisse d\'index ignorée', __FILE__) . ' (' . $last . ' -> ' . $raw . ')');
-				$raw = floatval($last);
-			}
-		}
-		$this->setConfiguration('last_raw', $raw);
-		return $raw + $offset;
-	}
+	/*     * ***********************Historique*************************** */
 
 	/* Puissance moyenne pondérée par le temps, depuis l'historique (initialisation) */
-	private function getAvgPower($_src, $_fromTs, $_toTs) {
-		if (!$_src->getIsHistorized()) {
+	private function getAvgPower($_cmd, $_fromTs, $_toTs) {
+		if (!$_cmd->getIsHistorized()) {
 			return null;
 		}
 		$from = date('Y-m-d H:i:s', $_fromTs);
 		$to = date('Y-m-d H:i:s', $_toTs);
 		try {
 			if (method_exists('history', 'getTemporalAvg')) {
-				$avg = history::getTemporalAvg($_src->getId(), $from, $to);
+				$avg = history::getTemporalAvg($_cmd->getId(), $from, $to);
 			} else {
-				$stat = history::getStatistique($_src->getId(), $from, $to);
+				$stat = history::getStatistique($_cmd->getId(), $from, $to);
 				$avg = isset($stat['avg']) ? $stat['avg'] : null;
 			}
 		} catch (Exception $e) {
@@ -375,15 +474,15 @@ class kwatt extends eqLogic {
 	 * première valeur valide (> 0 et <= index actuel) à partir de cet instant.
 	 * On ne prend pas le minimum : une seule valeur parasite à 0 le fausserait.
 	 */
-	private function historyIndexAt($_src, $_fromTs, $_maxRaw) {
-		if (!$_src->getIsHistorized()) {
+	private function historyIndexAt($_cmd, $_fromTs, $_maxRaw) {
+		if (!$_cmd->getIsHistorized()) {
 			return null;
 		}
 		$now = time();
 		foreach (array($_fromTs + 86400, $now) as $toTs) {
 			$toTs = min($toTs, $now);
 			try {
-				$rows = history::all($_src->getId(), date('Y-m-d H:i:s', $_fromTs), date('Y-m-d H:i:s', $toTs));
+				$rows = history::all($_cmd->getId(), date('Y-m-d H:i:s', $_fromTs), date('Y-m-d H:i:s', $toTs));
 			} catch (Exception $e) {
 				log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('lecture historique impossible', __FILE__) . ' : ' . $e->getMessage());
 				return null;
@@ -404,57 +503,70 @@ class kwatt extends eqLogic {
 		return null;
 	}
 
-	/* Index au début de la période, reconstitué depuis l'historique */
-	private function initSnap($_src, $_start, $_idx) {
+	/* Index total au début de la période, reconstitué source par source */
+	private function initSnap($_sources, $_values, $_start) {
 		$startTs = strtotime($_start);
-		if ($this->isPowerMode()) {
-			$avg = $this->getAvgPower($_src, $startTs, time());
-			if ($avg === null) {
-				log::add(__CLASS__, 'info', $this->getHumanName() . ' : ' . __('pas d\'historique de puissance depuis', __FILE__) . ' ' . $_start . ', ' . __('départ à maintenant', __FILE__));
-				return $_idx;
-			}
-			$snap = $_idx - $this->fixPower($avg) * (time() - $startTs) / 3600;
-			log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('puissance moyenne depuis', __FILE__) . ' ' . $_start . ' = ' . round($avg, 1) . ' W');
-			return $snap;
-		}
-		$offset = floatval($this->getConfiguration('offset', 0));
-		$v = $this->historyIndexAt($_src, $startTs, $_idx - $offset);
-		if ($v === null) {
-			log::add(__CLASS__, 'info', $this->getHumanName() . ' : ' . __('pas d\'historique depuis', __FILE__) . ' ' . $_start . ', ' . __('départ à maintenant', __FILE__));
-			return $_idx;
-		}
-		log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('index au', __FILE__) . ' ' . $_start . ' = ' . $v);
-		return min($v + $offset, $_idx);
-	}
-
-	/* Valeur d'Hier dès la création (depuis l'historique) */
-	private function initHier($_src, $_coef) {
-		if (!$_src->getIsHistorized()) {
-			log::add(__CLASS__, 'warning', $this->getHumanName() . ' : ' . __('la commande source n\'est pas historisée : impossible de reconstituer les valeurs passées', __FILE__));
-			return;
-		}
-		$startTs = strtotime(date('Y-m-d 00:00:00', strtotime('-1 day')));
-		$endTs = strtotime(date('Y-m-d 00:00:00'));
-		$hier = null;
-		if ($this->isPowerMode()) {
-			$avg = $this->getAvgPower($_src, $startTs, $endTs);
-			if ($avg !== null) {
-				$hier = $this->fixPower($avg) * 24;
-			}
-		} else {
-			$raw = $_src->execCmd();
-			if (is_numeric($raw)) {
-				$a = $this->historyIndexAt($_src, $startTs, floatval($raw));
-				$b = $this->historyIndexAt($_src, $endTs, floatval($raw));
-				if ($a !== null && $b !== null && $b >= $a) {
-					$hier = $b - $a;
+		$snap = 0;
+		foreach ($_sources as $k => $src) {
+			$v = $_values[$k];
+			$start = null;
+			if ($this->isPowerMode()) {
+				$avg = $this->getAvgPower($src['cmd'], $startTs, time());
+				if ($avg !== null) {
+					$start = $v - $this->fixPower($avg) * (time() - $startTs) / 3600;
+				}
+			} else {
+				$offset = floatval($this->getSrcState($src['id'])['offset']);
+				$h = $this->historyIndexAt($src['cmd'], $startTs, $v - $offset);
+				if ($h !== null) {
+					$start = min($h + $offset, $v);
 				}
 			}
+			if ($start === null) {
+				log::add(__CLASS__, 'info', $this->getHumanName() . ' : #' . $src['id'] . '# ' . __('pas d\'historique depuis', __FILE__) . ' ' . $_start . ', ' . __('départ à maintenant', __FILE__));
+				$start = $v;
+			} else {
+				log::add(__CLASS__, 'debug', $this->getHumanName() . ' : #' . $src['id'] . '# ' . __('au', __FILE__) . ' ' . $_start . ' = ' . round($start, 3));
+			}
+			$snap += $src['sign'] * $start;
 		}
-		if ($hier !== null) {
-			$this->checkAndUpdateCmd('hier', round($hier * $_coef, 2));
-			log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('hier reconstitué', __FILE__) . ' = ' . round($hier * $_coef, 2));
+		return $snap;
+	}
+
+	/* Valeur d'Hier dès la création (depuis l'historique), toutes sources ou rien */
+	private function initHier($_sources, $_coef) {
+		$startTs = strtotime(date('Y-m-d 00:00:00', strtotime('-1 day')));
+		$endTs = strtotime(date('Y-m-d 00:00:00'));
+		$total = 0;
+		foreach ($_sources as $src) {
+			if (!$src['cmd']->getIsHistorized()) {
+				log::add(__CLASS__, 'warning', $this->getHumanName() . ' : #' . $src['id'] . '# ' . __('n\'est pas historisée : impossible de reconstituer les valeurs passées', __FILE__));
+				return;
+			}
+			$hier = null;
+			if ($this->isPowerMode()) {
+				$avg = $this->getAvgPower($src['cmd'], $startTs, $endTs);
+				if ($avg !== null) {
+					$hier = $this->fixPower($avg) * 24;
+				}
+			} else {
+				$raw = $src['cmd']->execCmd();
+				if (is_numeric($raw)) {
+					$a = $this->historyIndexAt($src['cmd'], $startTs, floatval($raw));
+					$b = $this->historyIndexAt($src['cmd'], $endTs, floatval($raw));
+					if ($a !== null && $b !== null && $b >= $a) {
+						$hier = $b - $a;
+					}
+				}
+			}
+			if ($hier === null) {
+				return;
+			}
+			$total += $src['sign'] * $hier;
 		}
+		$value = round(max(0, $total) * $_coef, 2);
+		$this->checkAndUpdateCmd('hier', $value);
+		log::add(__CLASS__, 'debug', $this->getHumanName() . ' : ' . __('hier reconstitué', __FILE__) . ' = ' . $value);
 	}
 
 	public function resetState($_save = true) {
@@ -472,6 +584,37 @@ class kwatt extends eqLogic {
 
 	/*     * *********************Méthodes d'instance************************* */
 
+	/* Migration de l'état des versions <= 1.3 (une seule source) vers l'état par source */
+	private function migrateState() {
+		$raw = $this->getRawSources();
+		if (count($raw) == 0 || !isset($raw[0]['cmd'])) {
+			return;
+		}
+		$id = str_replace('#', '', trim($raw[0]['cmd']));
+		if (!is_numeric($id)) {
+			return;
+		}
+		$id = intval($id);
+		// Mode index : last_raw / offset
+		$lastRaw = $this->getConfiguration('last_raw', '');
+		if (!self::isEmpty($lastRaw) && !is_array($this->getConfiguration('src_state', ''))) {
+			$this->setSrcState($id, array('last_raw' => floatval($lastRaw), 'offset' => floatval($this->getConfiguration('offset', 0))));
+		}
+		$this->setConfiguration('last_raw', '');
+		$this->setConfiguration('offset', '');
+		// Mode puissance : pw_index unique -> par source
+		$pw = $this->getConfiguration('pw_index', '');
+		if (!self::isEmpty($pw) && !is_array($pw)) {
+			$this->setConfiguration('pw_index', array($id => floatval($pw)));
+		}
+		if ($this->getId() != '') {
+			$cache = $this->getCache('pw_state', '');
+			if (is_array($cache) && array_key_exists('index', $cache)) {
+				$this->setCache('pw_state', array($id => $cache));
+			}
+		}
+	}
+
 	public function preSave() {
 		if ($this->getConfiguration('autorefresh', '') == '') {
 			$this->setConfiguration('autorefresh', self::DEFAULT_CRON);
@@ -479,11 +622,19 @@ class kwatt extends eqLogic {
 		if ($this->getConfiguration('unite', '') == '') {
 			$this->setConfiguration('unite', 'kWh');
 		}
-		// Source ou type changé : on repart de zéro (réinitialisé depuis l'historique)
+		// Migration versions <= 1.3 : source_cmd -> sources
+		$sources = $this->getConfiguration('sources', '');
+		if ((!is_array($sources) || count($sources) == 0) && trim($this->getConfiguration('source_cmd', '')) != '') {
+			$this->setConfiguration('sources', array(array('cmd' => $this->getConfiguration('source_cmd'), 'sign' => '+')));
+		}
+		$this->setConfiguration('source_cmd', '');
+		$this->migrateState();
+
+		// Sources ou type changés : on repart de l'historique
 		if ($this->getId() != '') {
 			$old = self::byId($this->getId());
 			if (is_object($old) && (
-				$old->getConfiguration('source_cmd') != $this->getConfiguration('source_cmd') ||
+				$old->sourcesSignature() != $this->sourcesSignature() ||
 				$old->getConfiguration('source_type') != $this->getConfiguration('source_type')
 			)) {
 				$this->resetState(false);
@@ -501,7 +652,7 @@ class kwatt extends eqLogic {
 		$this->createAction('recalc', __('Recalculer depuis l\'historique', __FILE__), $order++);
 
 		$this->setListener();
-		if ($this->getIsEnable() && $this->getSourceCmd() !== null) {
+		if ($this->getIsEnable() && count($this->getSources()) > 0) {
 			$this->compute();
 		}
 	}
